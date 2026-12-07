@@ -97,6 +97,7 @@ USER 185
 # Remove once the image is rebuilt on a base image containing the OpenJDK fix.
 # JDK_JAVA_OPTIONS is read directly by the java launcher and set independently, so the flag survives a runtime
 # override of JAVA_OPTS_APPEND (e.g. docker run -e JAVA_OPTS_APPEND=...).
+# Keep in sync: this flag is also set in src/main/resources/application.yml (quarkus.jib.environment-variables
 ENV JDK_JAVA_OPTIONS="-XX:-UseBASE64Intrinsics"
 ENV JAVA_OPTS_APPEND="-Dquarkus.http.host=0.0.0.0 -Djava.util.logging.manager=org.jboss.logmanager.LogManager"
 ENV JAVA_APP_JAR="/deployments/quarkus-run.jar"
