@@ -2,6 +2,11 @@ quarkus:
   application:
     name: kruize-optimizer-service
     version: 1.0.0
+  jib:
+    environment-variables:
+      # CVE-2026-114938 mitigation (java4shell). Jib ignores the Dockerfiles, so the flag is set here for
+      # images built by build_and_push.sh. Keep in sync with src/main/docker/Dockerfile.jvm
+      JDK_JAVA_OPTIONS: "-XX:-UseBASE64Intrinsics"
   smallrye-openapi:
     path: /openapi
   swagger-ui:
