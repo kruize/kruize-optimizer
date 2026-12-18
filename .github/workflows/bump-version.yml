@@ -1,0 +1,231 @@
+  name: Bump Release Version
+
+  on:
+    workflow_dispatch:
+      inputs:
+        new_version:
+          description: 'New release version (e.g. 0.0.3 or 0.1)'
+          required: true
+          type: string
+        target_branch:
+          description: 'Target branch to open the PR against'
+          required: false
+          default: 'mvp_demo'
+          type: string
+
+  permissions:
+    contents: read
+
+  # One bump at a time per target branch
+  concurrency:
+    group: bump-version-${{ inputs.target_branch || 'mvp_demo' }}
+    cancel-in-progress: false
+
+  jobs:
+    # Job 1 runs project-controlled code (Maven) and therefore never has any token or secret.
+    prepare:
+      name: Prepare version bump
+      runs-on: ubuntu-latest
+      timeout-minutes: 15
+      if: github.ref == 'refs/heads/mvp_demo' || github.ref == 'refs/heads/main'
+      permissions:
+        contents: read
+      outputs:
+        branch: ${{ steps.target.outputs.branch }}
+        base_sha: ${{ steps.base-sha.outputs.sha }}
+        old_version: ${{ steps.bump.outputs.old_version }}
+        new_version: ${{ steps.bump.outputs.new_version }}
+      steps:
+        - name: Determine target base branch
+          id: target
+          env:
+            INPUT_TARGET_BRANCH: ${{ inputs.target_branch }}
+          run: |
+            # Defaults to mvp_demo if the input is cleared
+            TARGET="${INPUT_TARGET_BRANCH:-mvp_demo}"
+            # Allowlist of characters (note: '-' is last so it is literal, not a range) and a valid Git ref
+            if ! [[ "${TARGET}" =~ ^[A-Za-z0-9_][A-Za-z0-9_./-]*$ ]] || ! git check-ref-format --branch "${TARGET}" >/dev/null 2>&1; then
+              echo "::error::Invalid target branch '${TARGET}'."
+              exit 1
+            fi
+            echo "branch=${TARGET}" >> "$GITHUB_OUTPUT"
+
+        - name: Checkout repository
+          uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+          with:
+            ref: ${{ steps.target.outputs.branch }}
+            fetch-depth: 1
+            persist-credentials: false
+
+        # Recorded so the PR job can use, and re-verify, exactly the commit that was validated
+        - name: Record validated commit
+          id: base-sha
+          run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+        - name: Set up Java 25
+          uses: actions/setup-java@3a4f6e1af504cf6a31855fa899c6aa5355ba6c12 # v4.7.0
+          with:
+            java-version: '25'
+            distribution: 'temurin'
+            cache: 'maven'
+
+        - name: Bump version in pom.xml and deployment manifest
+          id: bump
+          env:
+            RAW_NEW_VER: ${{ inputs.new_version }}
+            TARGET: ${{ steps.target.outputs.branch }}
+          run: |
+            # 1. Clean and validate version input (strip leading 'v' and whitespace)
+            NEW_VER="${RAW_NEW_VER#v}"
+            NEW_VER="$(echo "${NEW_VER}" | tr -d '[:space:]')"
+
+            # Must be a valid Docker tag and Maven version (e.g. 0.0.3, 0.1, 1.0.0-rc1)
+            if ! [[ "${NEW_VER}" =~ ^[0-9]+(\.[0-9]+)+(-[a-zA-Z0-9_.-]+)?$ ]]; then
+              echo "::error::Invalid version format '${NEW_VER}'. Expected e.g. 0.0.3 or 0.1."
+              exit 1
+            fi
+
+            # 2. Current POM version
+            OLD_VER=$(mvn -B -ntp -q -DforceStdout -Dexpression=project.version help:evaluate)
+            echo "Target branch: ${TARGET}"
+            echo "Current version: ${OLD_VER}"
+            echo "New version: ${NEW_VER}"
+
+            # 3. New version must be strictly newer, using Maven's own ordering
+            #    (sort -V orders qualifiers differently from Maven)
+            MAVEN_LIB_DIR=$(dirname "$(dirname "$(readlink -f "$(which mvn)")")")/lib
+            MAVEN_ARTIFACT_JAR=$(find "$MAVEN_LIB_DIR" -maxdepth 1 -name "maven-artifact-*.jar" | head -n 1)
+            if [ -z "$MAVEN_ARTIFACT_JAR" ]; then
+              echo "::error::maven-artifact jar not found in $MAVEN_LIB_DIR"
+              exit 1
+            fi
+            cat << 'EOF' > VersionComparator.java
+            import org.apache.maven.artifact.versioning.ComparableVersion;
+
+            public class VersionComparator {
+                public static void main(String[] args) {
+                    int cmp = new ComparableVersion(args[1]).compareTo(new ComparableVersion(args[0]));
+                    System.out.println(cmp > 0 ? "NEWER" : (cmp == 0 ? "SAME" : "OLDER"));
+                }
+            }
+            EOF
+            RESULT=$(java -cp "$MAVEN_ARTIFACT_JAR" VersionComparator.java "${OLD_VER}" "${NEW_VER}")
+            rm -f VersionComparator.java
+            if [ "${RESULT}" != "NEWER" ]; then
+              echo "::error::Target version (${NEW_VER}) must be newer than the current version (${OLD_VER}) [${RESULT}]."
+              exit 1
+            fi
+
+            echo "old_version=${OLD_VER}" >> "$GITHUB_OUTPUT"
+            echo "new_version=${NEW_VER}" >> "$GITHUB_OUTPUT"
+
+            # 4. Update the Maven POM version
+            mvn -B -ntp versions:set -DnewVersion="${NEW_VER}" -DgenerateBackupPoms=false
+
+            # 5. Update the optimizer image tag in the deployment manifest (dots escaped so they match literally)
+            ESCAPED_OLD_VER=$(printf '%s\n' "${OLD_VER}" | sed 's/\./\\./g')
+            sed -i "s|quay.io/kruize/kruize-optimizer:${ESCAPED_OLD_VER}\b|quay.io/kruize/kruize-optimizer:${NEW_VER}|g" \
+              deployment/base/deployment.yaml
+            if ! grep -q "quay.io/kruize/kruize-optimizer:${NEW_VER}\$" deployment/base/deployment.yaml; then
+              echo "::error::deployment/base/deployment.yaml does not reference image tag ${OLD_VER}; update it manually."
+              exit 1
+            fi
+
+        - name: Verify build
+          run: mvn -B -ntp clean compile
+
+        - name: Upload bumped files
+          uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+          with:
+            name: bumped-files
+            path: |
+              pom.xml
+              deployment/base/deployment.yaml
+            retention-days: 1
+            if-no-files-found: error
+
+    # Job 2 holds the GitHub App token and runs only trusted actions and git/gh; it never runs Maven.
+    create-pull-request:
+      name: Open pull request
+      runs-on: ubuntu-latest
+      timeout-minutes: 15
+      needs: prepare
+      # Approval gate: configure required reviewers and a branch restriction on this environment
+      environment: release
+      permissions:
+        contents: read
+      steps:
+        - name: Checkout validated commit
+          uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+          with:
+            ref: ${{ needs.prepare.outputs.base_sha }}
+            fetch-depth: 1
+            persist-credentials: false
+
+        # PRs created with GITHUB_TOKEN do not trigger other workflows (e.g. Build Check),
+        # so use a GitHub App token scoped to only what this job needs.
+        # Requires the APP_ID variable and APP_PRIVATE_KEY secret.
+        - name: Generate GitHub App token
+          id: app-token
+          uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
+          with:
+            app-id: ${{ vars.APP_ID }}
+            private-key: ${{ secrets.APP_PRIVATE_KEY }}
+            owner: ${{ github.repository_owner }}
+            repositories: ${{ github.event.repository.name }}
+            permission-contents: write
+            permission-pull-requests: write
+
+        - name: Ensure target branch has not moved since validation
+          env:
+            GH_TOKEN: ${{ steps.app-token.outputs.token }}
+            BRANCH: ${{ needs.prepare.outputs.branch }}
+            BASE_SHA: ${{ needs.prepare.outputs.base_sha }}
+          run: |
+            gh auth setup-git
+            git fetch origin "${BRANCH}"
+            LATEST_SHA=$(git rev-parse FETCH_HEAD)
+            if [ "${LATEST_SHA}" != "${BASE_SHA}" ]; then
+              echo "::error::${BRANCH} moved from ${BASE_SHA} to ${LATEST_SHA} after validation. Re-run the workflow."
+              exit 1
+            fi
+
+        - name: Download bumped files
+          uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+          with:
+            name: bumped-files
+            path: .
+
+        - name: List changed files
+          id: changes
+          run: |
+            CHANGED_FILES=$(git diff --name-only | sed 's/^/- `/; s/$/`/')
+            {
+              echo "changed_files<<CHANGED_FILES_EOF"
+              echo "${CHANGED_FILES}"
+              echo "CHANGED_FILES_EOF"
+            } >> "$GITHUB_OUTPUT"
+
+        - name: Create pull request
+          uses: peter-evans/create-pull-request@197560e40247a4a511e4a792e6dbcfbcabd37b03 # v8.1.4
+          with:
+            token: ${{ steps.app-token.outputs.token }}
+            committer: "github-actions[bot] <github-actions[bot]@users.noreply.github.com>"
+            author: "github-actions[bot] <github-actions[bot]@users.noreply.github.com>"
+            commit-message: "Bump Kruize optimizer version to ${{ needs.prepare.outputs.new_version }}"
+            title: "Bump Kruize optimizer version to ${{ needs.prepare.outputs.new_version }} [${{ needs.prepare.outputs.branch }}]"
+            body: |
+              ### Automated Version Bump
+              - **Target Base Branch:** `${{ needs.prepare.outputs.branch }}`
+              - **Previous Version:** `${{ needs.prepare.outputs.old_version }}`
+              - **New Version:** `${{ needs.prepare.outputs.new_version }}`
+
+              #### Changed Files:
+              ${{ steps.changes.out0puts.changed_files }}
+            add-paths: |
+              pom.xml
+              deployment/base/deployment.yaml
+            signoff: true
+            base: ${{ needs.prepare.outputs.branch }}
+            branch: "automated/bump-version-${{ needs.prepare.outputs.branch }}"
+            delete-branch: true
