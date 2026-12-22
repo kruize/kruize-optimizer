@@ -3,7 +3,7 @@
     <modelVersion>4.0.0</modelVersion>
     <groupId>com.kruize.optimizer</groupId>
     <artifactId>kruize-optimizer</artifactId>
-    <version>0.0.2</version>
+    <version>0.0.3</version>
     <packaging>quarkus</packaging>
 
     <properties>
